@@ -1,6 +1,7 @@
 package apexjson
 
 import (
+	"encoding/binary"
 	"math/bits"
 	"unsafe"
 )
@@ -59,7 +60,7 @@ func swFindByteNot(src []byte, start, end uint32, b byte) uint32 {
 	for end-start >= swWordBytes {
 		w := *(*uint64)(unsafe.Pointer(&src[start]))
 		// eqMask: high bit set per byte where byte == b.
-		eqMask := swByteEqualMask(w, b)
+		eqMask := swExactEqualMask(w, b)
 		if eqMask != swWordMask {
 			nonMatch := ^eqMask & swWordMask
 			return start + uint32(bits.TrailingZeros64(nonMatch)>>3)
@@ -73,6 +74,14 @@ func swFindByteNot(src []byte, start, end uint32, b byte) uint32 {
 		start++
 	}
 	return end
+}
+
+// swExactEqualMask is needed when complementing or combining matches.
+// Adding 0x7f to the low seven bits sets bit 7 for every nonzero low
+// part without carrying into the next lane.
+func swExactEqualMask(w uint64, b byte) uint64 {
+	x := w ^ (uint64(b) * swWordReplicator)
+	return ^(((x &^ swWordMask) + 0x7f*swWordReplicator) | x) & swWordMask
 }
 
 // swSkipWS advances pos past leading JSON whitespace (' ', '\t', '\n', '\r')
@@ -94,10 +103,10 @@ func swSkipWS(src []byte, pos, end uint32) uint32 {
 	}
 	for end-pos >= swWordBytes {
 		w := *(*uint64)(unsafe.Pointer(&src[pos]))
-		ws := swByteEqualMask(w, ' ') |
-			swByteEqualMask(w, '\t') |
-			swByteEqualMask(w, '\n') |
-			swByteEqualMask(w, '\r')
+		ws := swExactEqualMask(w, ' ') |
+			swExactEqualMask(w, '\t') |
+			swExactEqualMask(w, '\n') |
+			swExactEqualMask(w, '\r')
 		if ws != swWordMask {
 			nonWS := ^ws & swWordMask
 			return pos + uint32(bits.TrailingZeros64(nonWS)>>3)
@@ -149,38 +158,19 @@ func swFindAnyByte8(src []byte, start, end uint32, sigs [8]byte) uint32 {
 }
 
 // swFindNonDigit returns the first byte that is not an ASCII decimal digit.
-// The SWAR masks are conservative; every candidate is checked byte-for-byte
-// before it is returned, preserving exact number-token semantics.
 func swFindNonDigit(src []byte, start, end uint32) uint32 {
 	return uint32(swFindNonDigitInt(src, int(start), int(end)))
 }
 
 func swFindNonDigitInt(src []byte, start, end int) int {
-	if start >= end {
-		return end
-	}
-	for start < end && uintptr(unsafe.Pointer(&src[start]))%swWordBytes != 0 {
-		if src[start] < '0' || src[start] > '9' {
-			return start
-		}
-		start++
-	}
 	for end-start >= swWordBytes {
-		w := *(*uint64)(unsafe.Pointer(&src[start]))
-		// Build an exact digit mask. Ten equality checks are worthwhile
-		// here because number runs are uncommon but can be very long, and
-		// unlike byte-range subtraction this cannot borrow across lanes.
-		digitMask := uint64(0)
-		for digit := byte('0'); digit <= '9'; digit++ {
-			digitMask |= swByteEqualMask(w, digit)
-		}
-		mask := ^digitMask & swWordMask
-		for mask != 0 {
-			i := start + bits.TrailingZeros64(mask)>>3
-			if src[i] < '0' || src[i] > '9' {
-				return i
-			}
-			mask &^= uint64(0x80) << (uint((i-start)&7) * 8)
+		w := binary.LittleEndian.Uint64(src[start:])
+		// Strip the high bits so neither addition can carry between lanes.
+		// For 7-bit x, x+70 >= 128 means x > '9', x+80 < 128 means x < '0'.
+		lo := w &^ swWordMask
+		mask := (w | (lo + 70*swWordReplicator) | ^(lo + 80*swWordReplicator)) & swWordMask
+		if mask != 0 {
+			return start + bits.TrailingZeros64(mask)/8
 		}
 		start += swWordBytes
 	}
@@ -219,38 +209,20 @@ func swFindStringEventMeta(src []byte, start, end uint32) (uint32, bool) {
 }
 
 func swFindStringEventMetaInt(src []byte, start, end int) (int, bool) {
-	if start >= end {
-		return end, true
-	}
-	ascii := true
-	for start < end && uintptr(unsafe.Pointer(&src[start]))%swWordBytes != 0 {
-		b := src[start]
-		if b >= 0x80 {
-			ascii = false
-		}
-		if b == '"' || b == '\\' || b < 0x20 {
-			return start, ascii
-		}
-		start++
-	}
+	var high uint64
 	for end-start >= swWordBytes {
-		w := *(*uint64)(unsafe.Pointer(&src[start]))
-		if w&swWordMask != 0 {
-			ascii = false
-		}
+		w := binary.LittleEndian.Uint64(src[start:])
 		mask := swByteEqualMask(w, '"') | swByteEqualMask(w, '\\') | swByteLessMask(w, 0x20)
-		for mask != 0 {
-			i := start + bits.TrailingZeros64(mask)>>3
-			b := src[i]
-			if b == '"' || b == '\\' || b < 0x20 {
-				return i, ascii
-			}
-			// Conservative less-than masks may identify a neighbour;
-			// discard that candidate and continue within the word.
-			mask &^= uint64(0x80) << (uint((i-start)&7) * 8)
+		if mask != 0 {
+			// Borrow can mark later lanes, but the first event is exact.
+			// Ignore non-ASCII bytes beyond the closing quote.
+			first := mask & -mask
+			return start + bits.TrailingZeros64(mask)/8, (high|(w&(first-1)))&swWordMask == 0
 		}
+		high |= w
 		start += swWordBytes
 	}
+	ascii := high&swWordMask == 0
 	for start < end {
 		b := src[start]
 		if b >= 0x80 {
@@ -270,28 +242,11 @@ func swFindStringEventMetaInt(src []byte, start, end int) (int, bool) {
 // maintaining that second result would add a high-bit test and a branch for
 // every eight-byte word on the hot clean-string path.
 func swFindStringEventInt(src []byte, start, end int) int {
-	if start >= end {
-		return end
-	}
-	for start < end && uintptr(unsafe.Pointer(&src[start]))%swWordBytes != 0 {
-		b := src[start]
-		if b == '"' || b == '\\' || b < 0x20 {
-			return start
-		}
-		start++
-	}
 	for end-start >= swWordBytes {
-		w := *(*uint64)(unsafe.Pointer(&src[start]))
+		w := binary.LittleEndian.Uint64(src[start:])
 		mask := swByteEqualMask(w, '"') | swByteEqualMask(w, '\\') | swByteLessMask(w, 0x20)
-		for mask != 0 {
-			i := start + bits.TrailingZeros64(mask)>>3
-			b := src[i]
-			if b == '"' || b == '\\' || b < 0x20 {
-				return i
-			}
-			// swByteLessMask can conservatively identify a neighbouring byte;
-			// discard only that candidate and validate the next one.
-			mask &^= uint64(0x80) << (uint((i-start)&7) * 8)
+		if mask != 0 {
+			return start + bits.TrailingZeros64(mask)/8
 		}
 		start += swWordBytes
 	}

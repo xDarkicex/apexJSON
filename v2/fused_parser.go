@@ -116,6 +116,11 @@ func (p *fusedParser) parseValue() (int32, bool) {
 	if p.pos >= p.end {
 		return noNode, p.failAt(p.pos, "unexpected end of input")
 	}
+	if s := &p.doc.slab; s.n >= s.limit {
+		if p.err = s.advance(); p.err != nil {
+			return noNode, false
+		}
+	}
 	start := p.pos
 	switch p.byteAt(p.pos) {
 	case '{':
@@ -216,6 +221,11 @@ func (p *fusedParser) parseObject(start int) (int32, bool) {
 		}
 		if p.stats != nil {
 			p.stats.Keys++
+		}
+		if s := &p.doc.slab; s.n >= s.limit {
+			if p.err = s.advance(); p.err != nil {
+				return noNode, false
+			}
 		}
 		p.doc.slab.newLeafFlags(nodeString, keyStart, keyEnd, flags)
 
@@ -469,55 +479,52 @@ func (p *fusedParser) scanDigits(pos int) int {
 
 func (p *fusedParser) scanStringFast() (uint32, uint32, tokenFlags, bool) {
 	open := p.pos
-	p.pos++
-	contentStart := p.pos
+	pos := open + 1
 	flags := tokenStringASCII
-	for p.pos < p.end {
-		event, ascii := swFindStringEventMetaInt(p.src, p.pos, p.end)
+	for {
+		event, ascii := swFindStringEventMetaInt(p.src, pos, p.end)
 		if !ascii {
 			flags &^= tokenStringASCII
 		}
 		if event == p.end {
-			p.pos = p.end
+			p.pos = event
 			return 0, 0, 0, p.failAt(open, "unterminated string")
 		}
-		p.pos = event
-		c := p.byteAt(p.pos)
-		switch {
-		case c == '"':
-			end := p.pos
-			p.pos++
-			return uint32(contentStart), uint32(end), flags, true
-		case c == '\\':
-			flags |= tokenStringEscaped
-			p.pos++
-			if p.pos >= p.end {
-				return 0, 0, 0, p.failAt(p.pos, "unterminated escape")
+		c := p.byteAt(event)
+		if c == '"' {
+			p.pos = event + 1
+			return uint32(open + 1), uint32(event), flags, true
+		}
+		if c != '\\' {
+			p.pos = event
+			return 0, 0, 0, p.failAt(event, "unescaped control character")
+		}
+		flags |= tokenStringEscaped
+		pos = event + 1
+		if pos >= p.end {
+			p.pos = pos
+			return 0, 0, 0, p.failAt(pos, "unterminated escape")
+		}
+		switch p.byteAt(pos) {
+		case '"', '\\', '/', 'b', 'f', 'n', 'r', 't':
+			pos++
+		case 'u':
+			pos++
+			if p.end-pos < 4 {
+				p.pos = pos
+				return 0, 0, 0, p.failAt(pos, "short unicode escape")
 			}
-			esc := p.byteAt(p.pos)
-			p.pos++
-			switch esc {
-			case '"', '\\', '/', 'b', 'f', 'n', 'r', 't':
-			case 'u':
-				if p.end-p.pos < 4 {
-					return 0, 0, 0, p.failAt(p.pos, "short unicode escape")
+			for end := pos + 4; pos < end; pos++ {
+				if !isHex(p.byteAt(pos)) {
+					p.pos = pos
+					return 0, 0, 0, p.failAt(pos, "invalid unicode escape")
 				}
-				for i := 0; i < 4; i++ {
-					if !isHex(p.byteAt(p.pos)) {
-						return 0, 0, 0, p.failAt(p.pos, "invalid unicode escape")
-					}
-					p.pos++
-				}
-			default:
-				return 0, 0, 0, p.failAt(p.pos-1, "invalid escape")
 			}
-		case c < 0x20:
-			return 0, 0, 0, p.failAt(p.pos, "unescaped control character")
 		default:
-			p.pos++
+			p.pos = pos + 1
+			return 0, 0, 0, p.failAt(pos, "invalid escape")
 		}
 	}
-	return 0, 0, 0, p.failAt(open, "unterminated string")
 }
 
 func (p *fusedParser) scanStringTimed() (uint32, uint32, tokenFlags, bool) {
@@ -536,53 +543,5 @@ func (p *fusedParser) scanStringTimed() (uint32, uint32, tokenFlags, bool) {
 			}
 		}
 	}()
-	p.pos++
-	contentStart := p.pos
-	flags := tokenStringASCII
-	for p.pos < p.end {
-		event, ascii := swFindStringEventMetaInt(p.src, p.pos, p.end)
-		if !ascii {
-			flags &^= tokenStringASCII
-		}
-		if event == p.end {
-			p.pos = p.end
-			return 0, 0, 0, p.failAt(open, "unterminated string")
-		}
-		p.pos = event
-		c := p.byteAt(p.pos)
-		switch {
-		case c == '"':
-			end := p.pos
-			p.pos++
-			return uint32(contentStart), uint32(end), flags, true
-		case c == '\\':
-			flags |= tokenStringEscaped
-			p.pos++
-			if p.pos >= p.end {
-				return 0, 0, 0, p.failAt(p.pos, "unterminated escape")
-			}
-			esc := p.byteAt(p.pos)
-			p.pos++
-			switch esc {
-			case '"', '\\', '/', 'b', 'f', 'n', 'r', 't':
-			case 'u':
-				if p.end-p.pos < 4 {
-					return 0, 0, 0, p.failAt(p.pos, "short unicode escape")
-				}
-				for i := 0; i < 4; i++ {
-					if !isHex(p.byteAt(p.pos)) {
-						return 0, 0, 0, p.failAt(p.pos, "invalid unicode escape")
-					}
-					p.pos++
-				}
-			default:
-				return 0, 0, 0, p.failAt(p.pos-1, "invalid escape")
-			}
-		case c < 0x20:
-			return 0, 0, 0, p.failAt(p.pos, "unescaped control character")
-		default:
-			p.pos++
-		}
-	}
-	return 0, 0, 0, p.failAt(open, "unterminated string")
+	return p.scanStringFast()
 }

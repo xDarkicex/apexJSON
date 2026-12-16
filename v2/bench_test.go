@@ -1,6 +1,7 @@
 package apexjson
 
 import (
+	"bytes"
 	"encoding/json"
 	"reflect"
 	"testing"
@@ -111,7 +112,6 @@ func parseLargeWithStats(dec *Decoder, src []byte) (parseStats, error) {
 	dec.err = nil
 	dec.src = src
 	dec.root = noNode
-	dec.arena.Reset()
 	dec.doc.slab.reset()
 	dec.doc.src = src
 
@@ -231,6 +231,11 @@ func benchmarkTapeEmission(b *testing.B, src []byte) {
 	for i := 0; i < b.N; i++ {
 		dec.doc.slab.reset()
 		for j, node := range nodes {
+			if s := &dec.doc.slab; s.n >= s.limit {
+				if err := s.advance(); err != nil {
+					b.Fatal(err)
+				}
+			}
 			idx := dec.doc.slab.appendFixedNode(node.Kind, node.Flags, node.Start, node.End)
 			if (node.Kind == nodeObject || node.Kind == nodeArray) && node.Skip == int32(j+1) {
 				dec.doc.slab.closeContainer(idx, node.End)
@@ -604,6 +609,21 @@ func BenchmarkUnmarshalMedium(t *testing.B) {
 		_ = Unmarshal(benchMedium, &m)
 	}
 	reportGBPerSec(t, len(benchMedium))
+}
+
+// Alternate independent buffers so borrowed strings must follow the new
+// input, and change a number to exercise replacement of boxed values.
+func BenchmarkUnmarshalMediumChangingInput(b *testing.B) {
+	inputs := [2][]byte{benchMedium, bytes.Replace(benchMedium, []byte("12345"), []byte("54321"), 1)}
+	var m map[string]any
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		if err := Unmarshal(inputs[i&1], &m); err != nil {
+			b.Fatal(err)
+		}
+	}
+	reportGBPerSec(b, len(benchMedium))
 }
 
 func BenchmarkStdlibUnmarshalMedium(t *testing.B) {

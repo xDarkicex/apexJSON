@@ -343,7 +343,7 @@ func (s *scanner) scanKnownKey(name string) (token, bool) {
 	base := s.srcBase
 	end := contentStart + len(name)
 	raw := s.src[contentStart:end]
-	if *(*string)(unsafe.Pointer(&raw)) != name {
+	if string(raw) != name {
 		return token{}, false
 	}
 	if *(*byte)(unsafe.Add(base, uintptr(end))) != '"' {
@@ -576,6 +576,9 @@ func (s *scanner) scanNumberSpan(start int) (end int, flags tokenFlags, ok bool)
 }
 
 func (s *scanner) scanDigits(pos int) int {
+	if pos >= s.end || s.byteAt(pos)-'0' > 9 {
+		return pos
+	}
 	if s.end-pos < swWordBytes {
 		for pos < s.end && s.byteAt(pos) >= '0' && s.byteAt(pos) <= '9' {
 			pos++

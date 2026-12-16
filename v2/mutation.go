@@ -198,8 +198,7 @@ func (v *Value) replaceFixed(raw []byte, kind nodeKind, flags tokenFlags) (bool,
 		return true, err
 	}
 	copy(doc.src[start:end], raw)
-	off := uintptr(v.idx)
-	*(*uint16)(unsafe.Add(doc.slab.metaBase, off<<1)) = uint16(kind) | uint16(flags)<<8
+	doc.slab.setMetadata(v.idx, uint16(kind)|uint16(flags)<<8)
 	v.src = doc.src
 	return true, nil
 }
@@ -348,7 +347,6 @@ func (d *parsedDoc) commitCandidate(candidateArena *memory.Arena, candidateCap i
 }
 
 func (d *parsedDoc) parseSource(src []byte) (int32, error) {
-	d.slab.arena.Reset()
 	d.slab.reset()
 	var p fusedParser
 	p.reset(d, src)

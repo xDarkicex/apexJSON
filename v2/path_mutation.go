@@ -125,7 +125,7 @@ func (d *Decoder) InsertPathRaw(path []string, replacement []byte, insertAfter b
 }
 
 func (d *Decoder) resolveMutationPath(path []string) (mutationPathTarget, error) {
-	if d == nil || d.arena == nil || d.err != nil || d.root == noNode || d.doc.root == noNode {
+	if d == nil || d.doc.slab.arena == nil || d.err != nil || d.root == noNode || d.doc.root == noNode {
 		if d != nil && d.err != nil {
 			return mutationPathTarget{}, d.err
 		}
@@ -336,25 +336,36 @@ func normalizeArrayInsertionIndex(index, length int) int {
 }
 
 func objectValueForKey(doc *parsedDoc, parent int32, key string) int32 {
-	src := doc.src
-	for child := firstChild(&doc.slab, parent); child != noNode; {
-		start, end := doc.slab.start(child), doc.slab.end(child)
-		if bytesEqualString(unescapeJSONStringFlags(doc.slab.flag(child), src[start:end]), key) {
+	s := &doc.slab
+	for child, limit := parent+1, s.skip(parent); child < limit; child = s.skip(child + 1) {
+		raw := doc.src[s.start(child):s.end(child)]
+		flags := s.flag(child)
+		if flags == tokenStringASCII {
+			// Go compares the byte span to the string without copying.
+			if string(raw) == key {
+				return child + 1
+			}
+		} else if decodedKeyEqual(raw, flags, key) {
 			return child + 1
 		}
-		value := child + 1
-		child = nextChild(&doc.slab, parent, value)
 	}
 	return noNode
 }
 
+func decodedKeyEqual(raw []byte, flags tokenFlags, key string) bool {
+	if !stringNeedsUnescapeFlags(flags, raw) {
+		return string(raw) == key
+	}
+	var scratch [192]byte
+	return string(appendUnescaped(scratch[:0], raw)) == key
+}
+
 func arrayValueAt(doc *parsedDoc, parent int32, index int) int32 {
-	child := firstChild(&doc.slab, parent)
-	for i := 0; child != noNode; i++ {
-		if i == index {
+	for child, limit := parent+1, doc.slab.skip(parent); child < limit; child = doc.slab.skip(child) {
+		if index == 0 {
 			return child
 		}
-		child = nextChild(&doc.slab, parent, child)
+		index--
 	}
 	return noNode
 }

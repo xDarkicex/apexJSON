@@ -3,6 +3,7 @@ package apexjson
 import (
 	"math"
 	"slices"
+	"sync"
 )
 
 // encodeAnyFast encodes the JSON shapes without reflect.
@@ -75,7 +76,9 @@ func encodeAnyFast(v any, buf *[]byte) (bool, error) {
 	case []string:
 		return true, encodeStringSlice(value, buf)
 	case map[string]string:
-		return true, encodeStringStringMap(value, buf)
+		return true, encodeScalarMap(value, buf)
+	case map[string]uint64:
+		return true, encodeScalarMap(value, buf)
 	}
 	return false, nil
 }
@@ -144,7 +147,9 @@ func encodeStringAnyMap(m map[string]any, buf *[]byte) error {
 		*buf = append(*buf, '}')
 		return nil
 	}
-	keys := make([]string, 0, len(m))
+	scratch := takeMapKeys(len(m))
+	defer releaseMapKeys(scratch)
+	keys := (*scratch)[:0]
 	for k := range m {
 		keys = append(keys, k)
 	}
@@ -163,14 +168,39 @@ func encodeStringAnyMap(m map[string]any, buf *[]byte) error {
 	return nil
 }
 
-// encodeStringStringMap encodes a map[string]string without reflect.
-func encodeStringStringMap(m map[string]string, buf *[]byte) error {
+// Large maps need sorting space. Keep Go string pointers visible to the
+// collector and clear all used slots before returning storage to the pool.
+var mapKeyPool = sync.Pool{New: func() any { return new([]string) }}
+
+func takeMapKeys(n int) *[]string {
+	p := mapKeyPool.Get().(*[]string)
+	*p = slices.Grow((*p)[:0], n)[:n]
+	return p
+}
+
+func releaseMapKeys(p *[]string) {
+	if cap(*p) > 4096 {
+		*p = nil
+	} else {
+		clear(*p)
+	}
+	mapKeyPool.Put(p)
+}
+
+// Share sorted key scratch across native scalar maps.
+func encodeScalarMap[T string | uint64](m map[string]T, buf *[]byte) error {
 	*buf = append(*buf, '{')
 	if len(m) == 0 {
 		*buf = append(*buf, '}')
 		return nil
 	}
-	keys := make([]string, 0, len(m))
+	var stack [mapStackScratch]string
+	keys := stack[:0]
+	if len(m) > len(stack) {
+		scratch := takeMapKeys(len(m))
+		defer releaseMapKeys(scratch)
+		keys = (*scratch)[:0]
+	}
 	for k := range m {
 		keys = append(keys, k)
 	}
@@ -181,7 +211,12 @@ func encodeStringStringMap(m map[string]string, buf *[]byte) error {
 		}
 		*buf = appendQuotedString(*buf, k)
 		*buf = append(*buf, ':')
-		*buf = appendQuotedString(*buf, m[k])
+		switch v := any(m[k]).(type) {
+		case string:
+			*buf = appendQuotedString(*buf, v)
+		case uint64:
+			*buf = appendUintFast(*buf, v)
+		}
 	}
 	*buf = append(*buf, '}')
 	return nil

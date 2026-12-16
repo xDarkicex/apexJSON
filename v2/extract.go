@@ -103,7 +103,28 @@ func (v Value) Str() string {
 	src := v.source()
 	flags := v.slab.flag(v.idx)
 	start, end := v.slab.start(v.idx), v.slab.end(v.idx)
-	return bytesToString(unescapeJSONStringFlags(flags, src[start:end]))
+	raw := src[start:end]
+	if !stringNeedsUnescapeFlags(flags, raw) {
+		return bytesToString(raw)
+	}
+	if v.owner != nil {
+		return v.owner.escaped.lookup(v.idx, raw)
+	}
+	return bytesToString(decodeEscaped(raw))
+}
+
+// AppendString appends the decoded string to dst. For a missing or
+// non-string value it returns dst unchanged. Supply enough capacity for
+// the decoded bytes to avoid allocations, including on the first call.
+func (v Value) AppendString(dst []byte) []byte {
+	if v.Type() != TypeString {
+		return dst
+	}
+	raw := v.source()[v.slab.start(v.idx):v.slab.end(v.idx)]
+	if !stringNeedsUnescapeFlags(v.slab.flag(v.idx), raw) {
+		return append(dst, raw...)
+	}
+	return appendUnescaped(dst, raw)
 }
 
 // Bytes returns the raw bytes of the value (for strings, no quotes; for
@@ -117,14 +138,6 @@ func (v Value) Bytes() []byte {
 		return nil
 	}
 	src := v.source()
-	switch v.slab.kind(v.idx) {
-	case nodeTrue:
-		return []byte("true")
-	case nodeFalse:
-		return []byte("false")
-	case nodeNull:
-		return []byte("null")
-	}
 	return src[v.slab.start(v.idx):v.slab.end(v.idx)]
 }
 
@@ -191,46 +204,36 @@ func (v Value) Map() map[string]Value {
 		return nil
 	}
 	src := v.source()
-	out := make(map[string]Value, 8)
-	for c := firstChild(v.slab, v.idx); c != noNode; {
-		start, end := v.slab.start(c), v.slab.end(c)
-		valIdx := c + 1
-		out[string(src[start:end])] = valueAt(v.owner, valIdx)
-		c = nextChild(v.slab, v.idx, valIdx)
+	// Preserve independent raw keys while allocating their bytes together.
+	s := v.slab
+	limit := s.skip(v.idx)
+	count, total := 0, 0
+	for c := v.idx + 1; c < limit; c = s.skip(c + 1) {
+		count++
+		total += int(s.end(c) - s.start(c))
+	}
+	out := make(map[string]Value, count)
+	keys := make([]byte, 0, total)
+	for c := v.idx + 1; c < limit; c = s.skip(c + 1) {
+		start := len(keys)
+		keys = append(keys, src[s.start(c):s.end(c)]...)
+		out[bytesToString(keys[start:])] = valueAt(v.owner, c+1)
 	}
 	return out
 }
 
 // Get extracts a value at the given path.
 func Get(data []byte, path ...string) Value {
-	doc, err := parse(data)
-	if err != nil {
-		return Value{}
-	}
-	v := valueAt(doc, doc.root)
-	for _, p := range path {
-		v = v.get(p)
-		if !v.found {
-			return v
-		}
-	}
-	return v
+	return GetPath(data, path)
 }
 
-// GetPath is like Get but takes a pre-built []string path.
+// GetPath is like Get but takes a pre-built path.
 func GetPath(data []byte, path []string) Value {
 	doc, err := parse(data)
 	if err != nil {
 		return Value{}
 	}
-	v := valueAt(doc, doc.root)
-	for _, p := range path {
-		v = v.get(p)
-		if !v.found {
-			return v
-		}
-	}
-	return v
+	return doc.lookup(doc.root, path)
 }
 
 // GetMany returns multiple values at the given paths in one parse.
@@ -241,63 +244,38 @@ func GetMany(data []byte, paths [][]string) []Value {
 	}
 	out := make([]Value, len(paths))
 	for i, path := range paths {
-		v := valueAt(doc, doc.root)
-		for _, p := range path {
-			v = v.get(p)
-			if !v.found {
-				break
-			}
-		}
-		out[i] = v
+		out[i] = doc.lookup(doc.root, path)
 	}
 	return out
 }
 
-// get follows one path step. p is either a JSON key or an array index.
 func (v Value) get(p string) Value {
-	if v.owner != nil && v.epoch != v.owner.generation {
+	if !v.Exists() || v.owner == nil {
 		return Value{}
 	}
-	if !v.found || v.slab == nil || v.idx == noNode || int(v.idx) >= v.slab.n {
-		return Value{}
-	}
-	src := v.source()
-	switch v.slab.kind(v.idx) {
-	case nodeObject:
-		for c := firstChild(v.slab, v.idx); c != noNode; {
-			start, end := v.slab.start(c), v.slab.end(c)
-			valIdx := c + 1
-			if bytesEqualString(src[start:end], p) {
-				return valueAt(v.owner, valIdx)
-			}
-			c = nextChild(v.slab, v.idx, valIdx)
-		}
-	case nodeArray:
-		idx, err := strconv.Atoi(p)
-		if err != nil || idx < 0 {
-			return Value{}
-		}
-		c := firstChild(v.slab, v.idx)
-		for i := 0; i < idx && c != noNode; i++ {
-			c = nextChild(v.slab, v.idx, c)
-		}
-		if c != noNode {
-			return valueAt(v.owner, c)
-		}
-	}
-	return Value{}
+	return v.owner.lookup(v.idx, []string{p})
 }
 
-func bytesEqualString(a []byte, b string) bool {
-	if len(a) != len(b) {
-		return false
-	}
-	for i := range a {
-		if a[i] != b[i] {
-			return false
+// Traverse by tape index and construct just the final handle.
+func (doc *parsedDoc) lookup(idx int32, path []string) Value {
+	for _, p := range path {
+		switch doc.slab.kind(idx) {
+		case nodeObject:
+			idx = objectValueForKey(doc, idx, p)
+		case nodeArray:
+			i, err := strconv.Atoi(p)
+			if err != nil || i < 0 {
+				return Value{}
+			}
+			idx = arrayValueAt(doc, idx, i)
+		default:
+			return Value{}
+		}
+		if idx == noNode {
+			return Value{}
 		}
 	}
-	return true
+	return valueAt(doc, idx)
 }
 
 // ErrPathNotFound is returned when an extraction path doesn't resolve.
