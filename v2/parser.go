@@ -43,9 +43,6 @@ func finalizeParsedDoc(doc *parsedDoc) {
 	if doc == nil {
 		return
 	}
-	if doc.slab.arena != nil {
-		_ = doc.slab.arena.Free()
-		doc.slab.arena = nil
-	}
+	doc.slab.free()
 	doc.releaseOwnedSource()
 }

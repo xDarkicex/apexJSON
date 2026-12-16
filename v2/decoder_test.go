@@ -82,7 +82,7 @@ func TestDecoderReset(t *testing.T) {
 		t.Fatal("expected value before reset")
 	}
 	oldRoot := dec.Root()
-	arena := dec.arena
+	arena := dec.doc.slab.arena
 	meta := dec.doc.slab.metaBase
 	starts := dec.doc.slab.startBase
 	ends := dec.doc.slab.endBase
@@ -114,7 +114,7 @@ func TestDecoderReset(t *testing.T) {
 	if dec.root != noNode || dec.doc.root != noNode || dec.doc.slab.n != 0 {
 		t.Fatal("reset did not clear decoder state")
 	}
-	if dec.arena != arena {
+	if dec.doc.slab.arena != arena {
 		t.Fatal("reset replaced the decoder arena")
 	}
 	if dec.doc.slab.metaBase != meta || dec.doc.slab.startBase != starts ||
@@ -160,7 +160,7 @@ func TestDecoderResetReleasesMutationSource(t *testing.T) {
 	if dec.src != nil || dec.doc.src != nil {
 		t.Fatal("reset retained mutation-owned source bytes")
 	}
-	if dec.arena == nil || owned == dec.arena {
+	if dec.doc.slab.arena == nil || owned == dec.doc.slab.arena {
 		t.Fatal("mutation source unexpectedly shared the decoder tape arena")
 	}
 

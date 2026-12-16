@@ -338,9 +338,9 @@ func (d *directDecoder) decodeKnownScalarAt(base unsafe.Pointer, fi *fieldInfo) 
 		}
 		raw := d.src[contentStart:contentEnd]
 		if stringNeedsUnescapeFlags(flags, raw) {
-			*(*string)(p) = bytesToString(unescapeJSONString(raw))
+			*(*string)(p) = bytesToString(decodeEscaped(raw))
 		} else {
-			*(*string)(p) = *(*string)(unsafe.Pointer(&raw))
+			*(*string)(p) = bytesToString(raw)
 		}
 		return true, nil
 	case fkInt, fkUint, fkFloat:
@@ -360,29 +360,9 @@ func (d *directDecoder) decodeKnownScalarAt(base unsafe.Pointer, fi *fieldInfo) 
 		raw := d.src[start:numberEnd]
 		switch fi.kind {
 		case fkInt:
-			if numberFlags&tokenNumberInteger != 0 {
-				if value, fast := parseInt64DigitsFast(raw, intBits(fi.goKind)); fast {
-					storeIntAt(p, fi.goKind, value)
-					return true, nil
-				}
-			}
-			value, parseErr := parseIntBytes(raw, intBits(fi.goKind))
-			if parseErr == nil {
-				storeIntAt(p, fi.goKind, value)
-			}
-			return true, parseErr
+			return true, storeScannedInt(raw, numberFlags, p, fi)
 		case fkUint:
-			if numberFlags&tokenNumberInteger != 0 {
-				if value, fast := parseUint64DigitsFast(raw, uintBits(fi.goKind)); fast {
-					storeUintAt(p, fi.goKind, value)
-					return true, nil
-				}
-			}
-			value, parseErr := parseUintBytes(raw, uintBits(fi.goKind))
-			if parseErr == nil {
-				storeUintAt(p, fi.goKind, value)
-			}
-			return true, parseErr
+			return true, storeScannedUint(raw, numberFlags, p, fi)
 		case fkFloat:
 			bits := 64
 			if fi.goKind == reflect.Float32 {
@@ -509,12 +489,8 @@ func (d *directDecoder) array(open token, rv reflect.Value, depth int) error {
 			structInfo = ti
 		}
 	}
-	if isSlice {
-		if rv.IsNil() {
-			rv.Set(reflect.MakeSlice(rv.Type(), 0, 0))
-		} else {
-			rv.SetLen(0)
-		}
+	if isSlice && rv.Len() != 0 {
+		rv.SetLen(0)
 	}
 
 	tok, err := d.nextValueToken()
@@ -535,13 +511,18 @@ func (d *directDecoder) array(open token, rv reflect.Value, depth int) error {
 		hasDst := false
 		if isSlice {
 			if i >= rv.Cap() {
-				newCap := rv.Cap() * 2
-				if newCap < i+1 {
-					newCap = i + 1
+				// After a small sample, estimate the rest of a top-level
+				// record array. Bound speculative growth on uneven inputs.
+				grow := max(1, i)
+				if depth == 0 && structInfo != nil && i >= 8 && i < 16 {
+					used := int(tok.Start - open.End)
+					if used > 0 {
+						remaining := len(d.src) - int(tok.Start)
+						limit := (2 << 20) / max(1, int(elemType.Size()))
+						grow = max(grow, min(limit, remaining/max(1, used/i)+1))
+					}
 				}
-				next := reflect.MakeSlice(rv.Type(), rv.Len(), newCap)
-				reflect.Copy(next, rv)
-				rv.Set(next)
+				rv.Grow(grow)
 			}
 			rv.SetLen(i + 1)
 			hasDst = true
@@ -605,18 +586,15 @@ func directScalarField(t reflect.Type) (fieldInfo, bool) {
 func (d *directDecoder) scalarArray(rv reflect.Value, depth int, fi fieldInfo) error {
 	isSlice := rv.Kind() == reflect.Slice
 	elemSize := fi.elemSize
-	oldLen := 0
+	var sh *decodeSliceHeader
 	if isSlice {
-		if rv.IsNil() {
+		sh = (*decodeSliceHeader)(unsafe.Pointer(rv.UnsafeAddr()))
+		if sh.data == nil {
 			rv.Set(reflect.MakeSlice(rv.Type(), 0, 8))
-		} else {
-			oldLen = rv.Len()
-			if fi.kind == fkString && oldLen != 0 {
-				sh := (*decodeSliceHeader)(unsafe.Pointer(rv.UnsafeAddr()))
-				clear(unsafe.Slice((*string)(sh.data), oldLen))
-			}
-			rv.SetLen(0)
+		} else if fi.kind == fkString && sh.len != 0 {
+			clear(unsafe.Slice((*string)(sh.data), sh.len))
 		}
+		sh.len = 0
 	}
 
 	tok, err := d.nextValueToken()
@@ -631,21 +609,11 @@ func (d *directDecoder) scalarArray(rv reflect.Value, depth int, fi fieldInfo) e
 		hasDst := !isSlice && i < rv.Len()
 		var p unsafe.Pointer
 		if isSlice {
-			if i >= rv.Cap() {
-				newCap := rv.Cap() * 2
-				if newCap < 8 {
-					newCap = 8
-				}
-				if newCap < i+1 {
-					newCap = i + 1
-				}
-				next := reflect.MakeSlice(rv.Type(), rv.Len(), newCap)
-				reflect.Copy(next, rv)
-				rv.Set(next)
+			if i >= sh.cap {
+				rv.Grow(max(1, 8-i))
 			}
-			rv.SetLen(i + 1)
+			sh.len = i + 1
 			hasDst = true
-			sh := (*decodeSliceHeader)(unsafe.Pointer(rv.UnsafeAddr()))
 			p = unsafe.Add(sh.data, uintptr(i)*elemSize)
 		} else if hasDst {
 			p = unsafe.Add(unsafe.Pointer(rv.UnsafeAddr()), uintptr(i)*elemSize)
@@ -807,19 +775,11 @@ func directScalarAt(tok token, src []byte, p unsafe.Pointer, fi *fieldInfo) erro
 		}
 	case fkInt:
 		if tok.Kind == kindNumber {
-			value, err := parseIntBytes(src[tok.Start:tok.End], intBits(fi.goKind))
-			if err == nil {
-				storeIntAt(p, fi.goKind, value)
-			}
-			return err
+			return storeScannedInt(src[tok.Start:tok.End], tok.Flags, p, fi)
 		}
 	case fkUint:
 		if tok.Kind == kindNumber {
-			value, err := parseUintBytes(src[tok.Start:tok.End], uintBits(fi.goKind))
-			if err == nil {
-				storeUintAt(p, fi.goKind, value)
-			}
-			return err
+			return storeScannedUint(src[tok.Start:tok.End], tok.Flags, p, fi)
 		}
 	case fkFloat:
 		if tok.Kind == kindNumber {
@@ -841,9 +801,9 @@ func directScalarAt(tok token, src []byte, p unsafe.Pointer, fi *fieldInfo) erro
 		if tok.Kind == kindString {
 			raw := src[tok.Start:tok.End]
 			if stringNeedsUnescapeFlags(tok.Flags, raw) {
-				*(*string)(p) = bytesToString(unescapeJSONString(raw))
+				*(*string)(p) = bytesToString(decodeEscaped(raw))
 			} else {
-				*(*string)(p) = *(*string)(unsafe.Pointer(&raw))
+				*(*string)(p) = bytesToString(raw)
 			}
 			return nil
 		}
@@ -853,4 +813,32 @@ func directScalarAt(tok token, src []byte, p unsafe.Pointer, fi *fieldInfo) erro
 
 func directSyntaxError(tok token, msg string) error {
 	return &SyntaxError{Offset: int64(tok.Start), Msg: msg}
+}
+
+func storeScannedInt(raw []byte, numberFlags tokenFlags, p unsafe.Pointer, fi *fieldInfo) error {
+	if numberFlags&tokenNumberInteger != 0 {
+		if value, fast := parseInt64DigitsFast(raw, intBits(fi.goKind)); fast {
+			storeIntAt(p, fi.goKind, value)
+			return nil
+		}
+	}
+	value, parseErr := parseIntBytes(raw, intBits(fi.goKind))
+	if parseErr == nil {
+		storeIntAt(p, fi.goKind, value)
+	}
+	return parseErr
+}
+
+func storeScannedUint(raw []byte, numberFlags tokenFlags, p unsafe.Pointer, fi *fieldInfo) error {
+	if numberFlags&tokenNumberInteger != 0 {
+		if value, fast := parseUint64DigitsFast(raw, uintBits(fi.goKind)); fast {
+			storeUintAt(p, fi.goKind, value)
+			return nil
+		}
+	}
+	value, parseErr := parseUintBytes(raw, uintBits(fi.goKind))
+	if parseErr == nil {
+		storeUintAt(p, fi.goKind, value)
+	}
+	return parseErr
 }

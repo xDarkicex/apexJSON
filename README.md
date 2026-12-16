@@ -150,12 +150,14 @@ name := dec.Get("user", "name").Str()
 fmt.Println(userID, name)
 ```
 
-Use `NewDecoderSize` when the default arena or node capacity is not appropriate for the documents being processed:
+`NewDecoder` starts with 4,096 tape nodes. Object keys, containers, and scalar values each use one node. When the initial columns fill, the decoder adds off-heap chunks of 65,536 nodes through `memory.Pool`. Existing nodes stay in place. Each chunk holds 896 KiB of column data. The pool maps virtual memory in 56 MiB slabs on demand and retains chunks across `Parse` and `Reset` until `Free`. Pool bookkeeping is allocated when the decoder is created. Growth errors are returned by `Parse`.
+
+Use `NewDecoderSize` to avoid growth when you know the expected document size.
 
 ```go
 dec, err := apexjson.NewDecoderSize(
 	64<<20, // off-heap arena bytes
-	1<<20,  // maximum tape nodes
+	1<<20,  // initial tape nodes
 )
 ```
 
@@ -164,6 +166,18 @@ dec, err := apexjson.NewDecoderSize(
 ### Zero-allocation navigation
 
 `Decoder.Get` and `Decoder.GetPath` return lazy `Value` handles into the tape and source buffer. They do not materialize maps or interface trees.
+
+For a stream of distinct escaped strings, reuse a destination buffer. `AppendString` appends decoded UTF-8 and leaves the destination unchanged for missing or non-string values. It needs no allocation when the destination has enough capacity.
+
+```go
+var scratch [256]byte
+value := dec.Get("property")
+text := value.AppendString(scratch[:0])
+// Consume text before reusing scratch.
+_ = text
+```
+
+`Value.Str()` borrows clean input. For repeated escaped strings up to 64 encoded bytes, a decoder with spare arena space can reuse immutable decoded strings. A cache miss may allocate. The decoder retains up to 16 such strings across resets. Use `Free` when retiring a decoder.
 
 For repeated traversal, use the iterators:
 
@@ -193,7 +207,52 @@ if value.Exists() {
 }
 ```
 
-For hot repeated queries, prefer one reusable `Decoder` rather than reparsing through the one-shot helper.
+Reuse one `Decoder` for repeated queries. After eight long scans or misses on a sufficiently large root object, `Get` and `GetPath` automatically build a fingerprint index. This preserves first-match lookup semantics. The decoder reuses index storage across parses and falls back to scanning if the index would exceed 1 MiB or storage is unavailable.
+
+### Fresh map contents on a reused decoder
+
+Use `dec.DecodeMap(src)` when each document must replace every field and the application finishes reading the map before decoding the next document. Reuse one decoder per worker and call `dec.Free()` when the worker exits.
+
+```go
+row, err := dec.DecodeMap(src)
+if err != nil {
+    return err
+}
+fmt.Println(row["id"])
+```
+
+Treat the entire result as read-only. Keep the source immutable. The next `DecodeMap`, `Parse`, `Reset` or `Free` invalidates the result, even on a failed parse. Use `Unmarshal` into a nil map for independently retained maps. Input strings can still borrow source bytes in either mode.
+
+The decoder clears and reuses native Go maps and arrays. These remain visible to the GC and retain capacity until `Free`. New shapes, cache misses and larger values can allocate. The tape uses off-heap storage. For selective access, use `Parse` and `Get` to skip map construction entirely.
+
+Run `GOEXPERIMENT=jsonv2 go test -run '^$' -bench '^BenchmarkFreshMapStorage$' -benchtime=500ms -count=5` from `v2` to compare allocation rates and process-wide GC cycles after warm-up.
+
+### Arena-backed object lookups and strings
+
+Use `Value.MapIn` when you need several random lookups in one object. It builds a read-only hash table in a caller-supplied `*memory.Arena` from `github.com/xDarkicex/memory`. The table checks eight key fingerprints at a time and confirms matches against the full key. Objects with only unescaped ASCII keys borrow the source bytes. Other objects store decoded keys in the arena. Keep the source immutable and the decoder and arena live during lookups. Duplicate keys resolve to the last value. `Get` returns a lazy `Value`, and `Len` counts distinct keys.
+
+```go
+arena, err := memory.NewArena(64<<10, 64)
+if err != nil {
+    return err
+}
+defer arena.Free()
+
+fields, err := dec.Root().MapIn(arena)
+if err != nil {
+    return err
+}
+name, err := fields.Get("name").StringIn(arena)
+if err != nil {
+    return err
+}
+dec.Reset() // fields is now stale, name is still valid
+fmt.Println(name)
+```
+
+`StringIn` copies and decodes even on a cache miss. The string survives decoder reuse and input changes. **Finish using the index and every arena string before calling `arena.Reset()` or `arena.Free()`.** This includes strings retained in Go map keys, interfaces or other goroutines. Access to released storage can crash the process. The index also requires a live source document. Both methods return errors on insufficient space.
+
+For ordinary `Unmarshal` results, large dynamic documents group strings and numbers in typed blocks. A result can keep its block alive after the decoder returns to the pool. Normal Go maps still own their buckets and can allocate.
 
 ## Unsafe mutation and copy-on-write
 
@@ -308,8 +367,9 @@ Decoding has the same shape. The parser builds an off-heap tape with no reflecti
 
 - AST/tape columns and reusable parser scratch memory are backed by `github.com/xDarkicex/memory` arenas.
 - The input `[]byte` is borrowed by parsed values and should remain alive and unchanged while those values are in use.
-- Clean strings on the direct typed path may alias the input bytes to avoid copying. Retain the input buffer for as long as those strings are needed.
-- `Decoder.Free` releases the arena and invalidates values obtained from that decoder.
+- Clean strings and map keys may alias the input bytes. Keep the buffer unchanged for as long as those strings or keys are in use.
+- Pooled dynamic decoding caches up to two boxed scalars per slot across 64 slots. Lookup keys live in the arena. Go retains ownership of string and interface results. Unique values, cache misses, cold pools, and newly materialized maps or slices can allocate.
+- `Decoder.Free` releases the arena and segment pool and invalidates values obtained from that decoder.
 - A `Value` retained across `Parse` or a variable-size mutation becomes stale and reports no live data.
 - Off-heap storage removes parser metadata from normal Go heap accounting; it does not make returned byte slices, Go destinations, or explicitly materialized maps allocation-free.
 
@@ -340,6 +400,22 @@ cd v2
 go test ./...
 go test -run '^$' -bench . -benchmem -count=5
 ```
+
+To compare ApexJSON with the Go 1.25 standard library's experimental `encoding/json/v2`, run this from `v2`:
+
+```bash
+GOEXPERIMENT=jsonv2 go test -run '^$' -bench '^BenchmarkStdlibV2$' -benchmem -benchtime=350ms -count=5
+```
+
+`BenchmarkStdlibV2` uses each package's default `Marshal` and `Unmarshal` options and checks decoded results and round trips before timing. Fresh runs zero the destination on every iteration. Reuse runs keep the destination after warm-up. The medium map alternates IDs and the large alternate case changes every row's name across two input buffers. Go's allocation metrics exclude off-heap storage. ApexJSON may borrow input strings, so keep input buffers immutable while reading results.
+
+See the [LibraVDB before and after benchmarks](v2/libravdb_bench.md) for consumer and full SQL query measurements.
+
+The [LibraVDB upgrade guide](v2/LIBRAVDB_HANDOFF.md) covers dependency updates, API lifetimes and suggested consumer changes.
+
+See the [Go 1.25.7 comparison results](v2/stdlib_v2_bench.md) for timings and allocations. The older `BenchmarkCompare*` cases labeled `JSONv2` use the separate `github.com/go-json-experiment/json` module.
+
+Run the same cases against [Sonnet](v2/sonnet_bench.md) with `GOEXPERIMENT=jsonv2 go test -run '^$' -bench '^BenchmarkSonnet$' -benchmem -benchtime=350ms -count=5` from `v2`.
 
 The comparison benchmarks include large record arrays, typed decode, marshal, append marshal, parser stages, dynamic decode, and query paths. Percentile latency collection is opt-in:
 
@@ -374,7 +450,7 @@ The struct path is unchanged because it was already reflection-free: field reads
 
 Against the other engines, on the same runs:
 
-| Workload | ApexJSON | encoding/json | GoJSON | json/v2 |
+| Workload | ApexJSON | encoding/json | GoJSON | go-json-experiment/json |
 | --- | ---: | ---: | ---: | ---: |
 | Marshal, small struct | 117.8 ns | 172.0 ns | 109.4 ns | 289.0 ns |
 | Marshal, generic map | **362.4 ns** | 940.1 ns | 763.4 ns | 898.1 ns |

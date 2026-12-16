@@ -1,6 +1,7 @@
 package apexjson
 
 import (
+	"math"
 	"unsafe"
 
 	"github.com/xDarkicex/memory"
@@ -75,40 +76,80 @@ type nodeColumns struct {
 // entries as part of the current document.
 type slab struct {
 	nodeColumns
-	n         int
-	arena     *memory.Arena
-	metaBase  unsafe.Pointer
-	startBase unsafe.Pointer
-	endBase   unsafe.Pointer
-	skipBase  unsafe.Pointer
+	n           int
+	arena       *memory.Arena
+	base, limit int // global index range of the active write segment
+	pool        *memory.Pool
+	directory   *tapeDirectory
+	metaBase    unsafe.Pointer
+	startBase   unsafe.Pointer
+	endBase     unsafe.Pointer
+	skipBase    unsafe.Pointer
 }
 
-func (s *slab) reset() { s.n = 0 }
+func (s *slab) reset() {
+	s.n = 0
+	if s.base != 0 {
+		s.useInitialColumns()
+	}
+}
+
+func (s *slab) useInitialColumns() {
+	s.base, s.limit = 0, len(s.meta)
+	s.metaBase = unsafe.Pointer(&s.meta[0])
+	s.startBase = unsafe.Pointer(&s.starts[0])
+	s.endBase = unsafe.Pointer(&s.ends[0])
+	s.skipBase = unsafe.Pointer(&s.skips[0])
+}
 
 func (s *slab) len() int { return s.n }
 
-func (s *slab) kind(idx int32) nodeKind {
-	return nodeKind(s.meta[idx] & 0xff)
-}
-
-func (s *slab) flag(idx int32) tokenFlags {
-	return tokenFlags(s.meta[idx] >> 8)
-}
-func (s *slab) start(idx int32) uint32 { return s.starts[idx] }
-func (s *slab) end(idx int32) uint32   { return s.ends[idx] }
-func (s *slab) skip(idx int32) int32   { return s.skips[idx] }
-
-// view is a scalar logical view for reflection-heavy decode branches. It
-// does not represent storage: the compiler can keep these fields in
-// registers while the tape remains columnar in memory.
-func (s *slab) view(idx int32) nodeView {
-	return nodeView{
-		Kind:  nodeKind(s.meta[idx] & 0xff),
-		Flags: tokenFlags(s.meta[idx] >> 8),
-		Start: s.starts[idx],
-		End:   s.ends[idx],
-		Skip:  s.skips[idx],
+func (s *slab) metadata(idx int32) uint16 {
+	if uint(idx) < uint(len(s.meta)) {
+		return s.meta[idx]
 	}
+	c, i := s.segment(idx)
+	return c.meta[i]
+}
+func (s *slab) kind(idx int32) nodeKind   { return nodeKind(s.metadata(idx) & 0xff) }
+func (s *slab) flag(idx int32) tokenFlags { return tokenFlags(s.metadata(idx) >> 8) }
+func (s *slab) setMetadata(idx int32, meta uint16) {
+	if uint(idx) < uint(len(s.meta)) {
+		s.meta[idx] = meta
+		return
+	}
+	c, i := s.segment(idx)
+	c.meta[i] = meta
+}
+func (s *slab) start(idx int32) uint32 {
+	if uint(idx) < uint(len(s.starts)) {
+		return s.starts[idx]
+	}
+	c, i := s.segment(idx)
+	return c.starts[i]
+}
+func (s *slab) end(idx int32) uint32 {
+	if uint(idx) < uint(len(s.ends)) {
+		return s.ends[idx]
+	}
+	c, i := s.segment(idx)
+	return c.ends[i]
+}
+func (s *slab) skip(idx int32) int32 {
+	if uint(idx) < uint(len(s.skips)) {
+		return s.skips[idx]
+	}
+	c, i := s.segment(idx)
+	return c.skips[i]
+}
+func (s *slab) view(idx int32) nodeView {
+	if uint(idx) < uint(len(s.meta)) {
+		m := s.meta[idx]
+		return nodeView{nodeKind(m & 0xff), tokenFlags(m >> 8), s.starts[idx], s.ends[idx], s.skips[idx]}
+	}
+	c, i := s.segment(idx)
+	m := c.meta[i]
+	return nodeView{nodeKind(m & 0xff), tokenFlags(m >> 8), c.starts[i], c.ends[i], c.skips[i]}
 }
 
 func (s *slab) newLeaf(kind nodeKind, start, end uint32) int32 {
@@ -124,20 +165,19 @@ func (s *slab) openContainer(kind nodeKind, start uint32) int32 {
 }
 
 func (s *slab) closeContainer(idx int32, end uint32) {
-	off := uintptr(idx)
-	*(*uint32)(unsafe.Add(s.endBase, off*unsafe.Sizeof(uint32(0)))) = end
-	*(*int32)(unsafe.Add(s.skipBase, off*unsafe.Sizeof(int32(0)))) = int32(s.n)
+	if uint(idx) < uint(len(s.meta)) {
+		s.ends[idx], s.skips[idx] = end, int32(s.n)
+		return
+	}
+	c, i := s.segment(idx)
+	c.ends[i], c.skips[i] = end, int32(s.n)
 }
 
-// appendFixedNode adds one tape entry to pre-sized off-heap columns. The
-// parser sizes the columns before entering the hot loop; overflow is a
-// configuration error and is kept out of the normal writer path.
+// parseValue and parseObject must reserve space before every value and key.
+// The active column pointers cover [base, limit), including on reuse.
 func (s *slab) appendFixedNode(kind nodeKind, flags tokenFlags, start, end uint32) int32 {
 	i := s.n
-	if i >= cap(s.meta) {
-		panic("apexjson: node slab capacity exceeded")
-	}
-	off := uintptr(i)
+	off := uintptr(i - s.base)
 	*(*uint16)(unsafe.Add(s.metaBase, off<<1)) =
 		uint16(kind) | uint16(flags)<<8
 	*(*uint32)(unsafe.Add(s.startBase, off<<2)) = start
@@ -147,17 +187,13 @@ func (s *slab) appendFixedNode(kind nodeKind, flags tokenFlags, start, end uint3
 	return int32(i)
 }
 
-// appendFixedOverflow is cold: normal parses reserve enough columns before
-// entering the parser. A tape cannot grow after parsing starts because its
-// columns are mmap-backed and all child indexes are written in-place.
-func (s *slab) appendFixedOverflow(kind nodeKind, flags tokenFlags, start, end uint32) int32 {
-	panic("apexjson: node slab capacity exceeded")
-}
-
 // initArena allocates each tape column from the supplied off-heap arena.
 // Allocating columns independently preserves the SoA layout and gives each
 // column its natural typed access without unsafe field-offset arithmetic.
 func (s *slab) initArena(arena *memory.Arena, capacity int) error {
+	if capacity <= 0 || capacity > math.MaxInt32 {
+		return memory.ErrInvalidSize
+	}
 	cols, err := allocNodeColumns(arena, capacity)
 	if err != nil {
 		return err
@@ -165,10 +201,7 @@ func (s *slab) initArena(arena *memory.Arena, capacity int) error {
 	s.nodeColumns = cols
 	s.n = 0
 	s.arena = arena
-	s.metaBase = unsafe.Pointer(&cols.meta[0])
-	s.startBase = unsafe.Pointer(&cols.starts[0])
-	s.endBase = unsafe.Pointer(&cols.ends[0])
-	s.skipBase = unsafe.Pointer(&cols.skips[0])
+	s.useInitialColumns()
 	return nil
 }
 
@@ -205,9 +238,12 @@ func allocNodeColumns(arena *memory.Arena, capacity int) (nodeColumns, error) {
 // arena-backed. One-shot documents own their arena until the last returned
 // Value is unreachable; Decoder documents reuse their caller-owned arena.
 type parsedDoc struct {
-	slab slab
-	src  []byte
-	root int32
+	escaped *escapedStrings
+	boxes   *scalarCache
+	work    *mapWorkspace
+	slab    slab
+	src     []byte
+	root    int32
 
 	// generation invalidates Value handles after a reparse. The source is
 	// borrowed until the first mutation, then moved into ownedSource. Keeping

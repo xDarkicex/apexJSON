@@ -93,13 +93,37 @@ func (e *Encoder) SetIndent(prefix, indent string) {
 // from the runtime type descriptor — no reflect.Value, no rv.Type() calls,
 // no per-call interface boxing in the typeInfo cache lookup.
 func Marshal(v any) ([]byte, error) {
+	// Dynamic containers can hide arbitrarily large nested values behind
+	// a single key. Stage them in reusable scratch and copy only the result.
+	switch v.(type) {
+	case map[string]any, map[string]string, map[string]uint64, []any, []string:
+		return marshalDynamic(v)
+	}
 	// Marshal returns the final byte slice to the caller, so encoding directly
 	// into that allocation avoids the previous full-document scratch copy.
-	buf := make([]byte, 0, marshalCapacityHint(v))
+	hint := marshalCapacityHint(v)
+	if hint == 0 {
+		return marshalDynamic(v)
+	}
+	buf := make([]byte, 0, hint)
 	if err := encodeAny(v, &buf); err != nil {
 		return nil, err
 	}
 	return buf, nil
+}
+
+func marshalDynamic(v any) ([]byte, error) {
+	s := marshalBufPool.Get().(*marshalScratch)
+	defer marshalBufPool.Put(s)
+	buf := s.buf[:0]
+	if err := encodeAny(v, &buf); err != nil {
+		return nil, err
+	}
+	// append already detached an oversized result from the arena.
+	if cap(buf) > cap(s.buf) {
+		return buf, nil
+	}
+	return append([]byte(nil), buf...), nil
 }
 
 // marshalCapacityHint is deliberately type-based and bounded. It is paid
@@ -113,14 +137,6 @@ func marshalCapacityHint(v any) int {
 		return 4
 	case string:
 		return clampCapacityHint(len(value)*2 + 2)
-	case map[string]any:
-		return clampCapacityHint(len(value)*48 + 2)
-	case map[string]string:
-		return clampCapacityHint(len(value)*48 + 2)
-	case []any:
-		return clampCapacityHint(len(value)*30 + 2)
-	case []string:
-		return clampCapacityHint(len(value)*30 + 2)
 	case bool, int, int32, int64, uint, uint32, uint64, float32, float64:
 		return 64
 	}
@@ -130,6 +146,10 @@ func marshalCapacityHint(v any) int {
 	words := (*[2]unsafe.Pointer)(unsafe.Pointer(&v))
 	ti := loadTypeInfo(uintptr(words[0]))
 	if ti != nil && ti.hintFromType {
+		// A map field makes the output size independent of struct size.
+		if ti.dynamicMapFields {
+			return 0
+		}
 		return clampCapacityHint(ti.sizeHint)
 	}
 	rv := reflect.ValueOf(v)
@@ -967,6 +987,14 @@ func encodeMapAddr(p unsafe.Pointer, ti *typeInfo, buf *[]byte) error {
 		return &ErrUnsupportedType{"<nil>"}
 	}
 	t := ti.typ
+	switch t {
+	case stringUint64MapType:
+		return encodeScalarMap(*(*map[string]uint64)(p), buf)
+	case stringAnyMapType:
+		return encodeStringAnyMap(*(*map[string]any)(p), buf)
+	case reflect.TypeFor[map[string]string]():
+		return encodeScalarMap(*(*map[string]string)(p), buf)
+	}
 	if t.Key().Kind() != reflect.String {
 		return &ErrUnsupportedType{Type: "map with non-string key"}
 	}
@@ -1094,7 +1122,7 @@ func appendQuotedString(buf []byte, s string) []byte {
 // the unsafe slice walker. The source slice is read only for the duration of
 // this call, so its temporary string view does not escape.
 func appendQuotedBytes(buf []byte, b []byte) []byte {
-	return appendQuotedString(buf, *(*string)(unsafe.Pointer(&b)))
+	return appendQuotedString(buf, bytesToString(b))
 }
 
 func hexChar(b byte) byte {

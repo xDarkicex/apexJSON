@@ -3,14 +3,14 @@ package apexjson
 // ObjectIter walks an object's fields without allocating. It retains a
 // pointer to the columnar tape and advances using subtree skip offsets.
 type ObjectIter struct {
-	src    []byte
-	slab   *slab
-	owner  *parsedDoc
-	epoch  uint64
-	parent int32
-	child  int32
-	key    int32
-	value  int32
+	src   []byte
+	slab  *slab
+	owner *parsedDoc
+	epoch uint64
+	limit int32
+	child int32
+	key   int32
+	value int32
 }
 
 // ObjectIter returns a zero-allocation iterator for an object value.
@@ -26,7 +26,7 @@ func (it *ObjectIter) Reset(v Value) {
 	it.slab = v.slab
 	it.owner = v.owner
 	it.epoch = v.epoch
-	it.parent = noNode
+	it.limit = noNode
 	it.child = noNode
 	it.key = noNode
 	it.value = noNode
@@ -34,21 +34,21 @@ func (it *ObjectIter) Reset(v Value) {
 		return
 	}
 	if v.found && v.slab != nil && v.idx != noNode && int(v.idx) < v.slab.n && v.slab.kind(v.idx) == nodeObject {
-		it.parent = v.idx
-		it.child = firstChild(v.slab, v.idx)
+		it.limit = v.slab.skip(v.idx)
+		it.child = v.idx + 1
 	}
 }
 
 // Next advances to the next field.
 func (it *ObjectIter) Next() bool {
-	if it.child == noNode {
+	if it.child >= it.limit || (it.owner != nil && it.epoch != it.owner.generation) {
 		it.key = noNode
 		it.value = noNode
 		return false
 	}
 	it.key = it.child
 	it.value = it.child + 1
-	it.child = nextChild(it.slab, it.parent, it.value)
+	it.child = it.slab.skip(it.value)
 	return true
 }
 
@@ -86,7 +86,7 @@ type ArrayIter struct {
 	slab    *slab
 	owner   *parsedDoc
 	epoch   uint64
-	parent  int32
+	limit   int32
 	child   int32
 	current int32
 	index   int
@@ -105,7 +105,7 @@ func (it *ArrayIter) Reset(v Value) {
 	it.slab = v.slab
 	it.owner = v.owner
 	it.epoch = v.epoch
-	it.parent = noNode
+	it.limit = noNode
 	it.child = noNode
 	it.current = noNode
 	it.index = -1
@@ -113,21 +113,21 @@ func (it *ArrayIter) Reset(v Value) {
 		return
 	}
 	if v.found && v.slab != nil && v.idx != noNode && int(v.idx) < v.slab.n && v.slab.kind(v.idx) == nodeArray {
-		it.parent = v.idx
-		it.child = firstChild(v.slab, v.idx)
+		it.limit = v.slab.skip(v.idx)
+		it.child = v.idx + 1
 	}
 }
 
 // Next advances to the next array element.
 func (it *ArrayIter) Next() bool {
-	if it.child == noNode {
+	if it.child >= it.limit || (it.owner != nil && it.epoch != it.owner.generation) {
 		it.current = noNode
 		return false
 	}
 	it.index++
 	current := it.child
 	it.current = current
-	it.child = nextChild(it.slab, it.parent, current)
+	it.child = it.slab.skip(current)
 	return true
 }
 

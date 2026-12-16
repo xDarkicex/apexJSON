@@ -7,12 +7,15 @@ import (
 	"math/bits"
 	"os"
 	"reflect"
+	"runtime"
 	"strconv"
 	"sync"
 	"sync/atomic"
+	"unicode/utf8"
 	"unsafe"
 )
 
+var stringUint64MapType = reflect.TypeFor[map[string]uint64]()
 var stringAnyMapType = reflect.TypeOf(map[string]any(nil))
 var debugUnescape = os.Getenv("APEXJSON_DEBUG") != ""
 
@@ -61,17 +64,17 @@ func Unmarshal(data []byte, v any) error {
 	if directTypeSupported(rv.Elem().Type(), 0) {
 		return unmarshalDirect(data, rv.Elem())
 	}
-	dec, acquireErr := acquireUnmarshalDecoder(len(data))
+	dec, acquireErr := acquireUnmarshalDecoder()
 	if acquireErr != nil {
 		return acquireErr
 	}
-	if err := dec.Parse(data); err != nil {
-		decoderPool.Put(dec)
+	if err := parseForUnmarshal(dec, data); err != nil {
+		releaseUnmarshalDecoder(dec)
 		return err
 	}
 	root := dec.Root()
 	err := decodeValue(&dec.doc, root.idx, dec.src, rv.Elem())
-	decoderPool.Put(dec)
+	releaseUnmarshalDecoder(dec)
 	return err
 }
 
@@ -82,34 +85,31 @@ func Unmarshal(data []byte, v any) error {
 // destination is reached through the concrete pointer, so nothing here needs
 // a reflect.Value.
 func unmarshalStringAnyMap(data []byte, dst *map[string]any) error {
-	dec, err := acquireUnmarshalDecoder(len(data))
+	dec, err := acquireUnmarshalDecoder()
 	if err != nil {
 		return err
 	}
-	if err := dec.Parse(data); err != nil {
-		decoderPool.Put(dec)
+	if err := parseForUnmarshal(dec, data); err != nil {
+		releaseUnmarshalDecoder(dec)
 		return err
 	}
 	root := dec.Root()
 	n := dec.doc.slab.view(root.idx)
 	if n.Kind == nodeNull {
-		decoderPool.Put(dec)
+		releaseUnmarshalDecoder(dec)
 		*dst = nil
 		return nil
 	}
 	if n.Kind != nodeObject {
-		decoderPool.Put(dec)
+		releaseUnmarshalDecoder(dec)
 		return &ErrTypeMismatch{SrcKind: n.Kind.String(), DstType: "map[string]interface {}"}
 	}
 	mp := *dst
 	if mp == nil {
-		// The AST stores object children as key/value pairs. Reserve the
-		// exact pair count so the map does not repeatedly grow while it is
-		// being filled.
-		mp = make(map[string]any, countObjectPairs(&dec.doc, root.idx))
+		mp = newDynamicMap(&dec.doc, root.idx)
 	}
 	mp, err = decodeAnyMapReuse(&dec.doc, root.idx, dec.src, mp)
-	decoderPool.Put(dec)
+	releaseUnmarshalDecoder(dec)
 	if err != nil {
 		return err
 	}
@@ -119,17 +119,17 @@ func unmarshalStringAnyMap(data []byte, dst *map[string]any) error {
 
 // unmarshalAnyValue decodes into an interface destination without reflect.
 func unmarshalAnyValue(data []byte, dst *any) error {
-	dec, err := acquireUnmarshalDecoder(len(data))
+	dec, err := acquireUnmarshalDecoder()
 	if err != nil {
 		return err
 	}
-	if err := dec.Parse(data); err != nil {
-		decoderPool.Put(dec)
+	if err := parseForUnmarshal(dec, data); err != nil {
+		releaseUnmarshalDecoder(dec)
 		return err
 	}
 	root := dec.Root()
 	value, err := decodeAnyNodeReuse(&dec.doc, root.idx, dec.src, nil)
-	decoderPool.Put(dec)
+	releaseUnmarshalDecoder(dec)
 	if err != nil {
 		return err
 	}
@@ -168,30 +168,42 @@ func unmarshalRawMessage(data []byte, dst *RawMessage) error {
 // The pooled Decoder owns the mmap-backed AST arena, so Parse and Unmarshal
 // can reuse parser storage without putting Go-managed result values in the
 // off-heap region.
-var decoderPool = sync.Pool{
-	New: func() any {
-		dec, err := NewDecoder()
-		if err != nil {
-			panic("apexjson: NewDecoder failed: " + err.Error())
-		}
-		return dec
-	},
+var decoderPool sync.Pool
+
+func parseForUnmarshal(d *Decoder, src []byte) error {
+	if err := d.Parse(src); err != nil {
+		return err
+	}
+	if d.doc.boxes != nil && d.doc.slab.n >= 256 {
+		d.doc.boxes.result.enabled = true
+	}
+	return nil
 }
 
-// acquireUnmarshalDecoder returns a pooled decoder with enough off-heap tape
-// capacity for this input. Public Unmarshal has no caller-supplied nodeCap,
-// so it must not inherit NewDecoder's small default and panic on large dynamic
-// documents. The byte-count bound also keeps malformed deeply nested input
-// as a normal syntax error rather than an arena-capacity panic.
-func acquireUnmarshalDecoder(inputLen int) (*Decoder, error) {
-	dec := decoderPool.Get().(*Decoder)
-	required := inputLen + 16
-	if required <= dec.nodeCap {
-		return dec, nil
+func releaseUnmarshalDecoder(d *Decoder) {
+	// Returned strings keep their own source alive. Do not pin a large
+	// document on an idle worker through either copy of the slice header.
+	if c := d.doc.boxes; c != nil && c.result.enabled {
+		c.result = resultBlocks{}
 	}
-	dec.Free()
-	arenaSize := uint64(required)*uint64(nodeSize) + 4*64
-	return NewDecoderSize(arenaSize, required)
+	d.src = nil
+	d.doc.src = nil
+	d.err = nil
+	decoderPool.Put(d)
+}
+
+func acquireUnmarshalDecoder() (*Decoder, error) {
+	if d, ok := decoderPool.Get().(*Decoder); ok {
+		return d, nil
+	}
+	d, err := NewDecoder()
+	if err != nil {
+		return nil, err
+	}
+	d.doc.initScalarCache()
+	// sync.Pool may discard a decoder at any GC. Release both mmap owners.
+	runtime.SetFinalizer(d, (*Decoder).Free)
+	return d, nil
 }
 
 // decodeValue dispatches on the Go destination type and recursively
@@ -246,7 +258,7 @@ func decodeIntoString(kind nodeKind, start, end uint32, flags tokenFlags, src []
 	raw := src[start:end]
 	if stringNeedsUnescapeFlags(flags, raw) {
 		// Has escapes or invalid UTF-8: allocate and unescape.
-		rv.SetString(bytesToString(unescapeJSONString(raw)))
+		rv.SetString(bytesToString(decodeEscaped(raw)))
 		return nil
 	}
 	// No escapes, valid UTF-8: alias src directly to avoid the copy.
@@ -254,7 +266,7 @@ func decodeIntoString(kind nodeKind, start, end uint32, flags tokenFlags, src []
 	// Unmarshal call. The user must not mutate src while the
 	// decoded value is in use — same constraint as
 	// json.RawMessage.
-	rv.SetString(*(*string)(unsafe.Pointer(&raw)))
+	rv.SetString(bytesToString(raw))
 	return nil
 }
 
@@ -318,9 +330,9 @@ func decodeIntoAny(doc *parsedDoc, rootIdx int32, src []byte, rv reflect.Value) 
 	case nodeString:
 		raw := src[n.Start:n.End]
 		if stringNeedsUnescapeFlags(n.Flags, raw) {
-			rv.Set(reflect.ValueOf(bytesToString(unescapeJSONString(raw))))
+			rv.Set(reflect.ValueOf(bytesToString(decodeEscaped(raw))))
 		} else {
-			rv.Set(reflect.ValueOf(*(*string)(unsafe.Pointer(&raw))))
+			rv.Set(reflect.ValueOf(bytesToString(raw)))
 		}
 	case nodeNumber:
 		// Match encoding/json: numbers unmarshal into any as float64.
@@ -385,14 +397,32 @@ func decodeAnyNode(doc *parsedDoc, idx int32, src []byte) (any, error) {
 	return decodeAnyNodeReuse(doc, idx, src, nil)
 }
 
+// Small objects fit in the first map group without counting pairs.
+func newDynamicMap(doc *parsedDoc, idx int32) map[string]any {
+	if doc.slab.skip(idx)-idx <= 1+2*8 {
+		return make(map[string]any)
+	}
+	return make(map[string]any, countObjectPairs(doc, idx))
+}
+
 func decodeAnyNodeReuse(doc *parsedDoc, idx int32, src []byte, old any) (any, error) {
 	n := doc.slab.view(idx)
 	switch n.Kind {
 	case nodeString:
 		raw := src[n.Start:n.End]
-		return decodeJSONStringValueFlags(raw, n.Flags), nil
+		if doc.work != nil {
+			idx = int32(textBucket(raw))
+		}
+		return doc.boxes.text(idx, raw, n.Flags, old), nil
 	case nodeNumber:
-		return parseFloatBytes(src[n.Start:n.End], 64)
+		f, err := parseFloatBytes(src[n.Start:n.End], 64)
+		if err != nil {
+			return nil, err
+		}
+		if doc.work != nil && doc.boxes != nil {
+			return doc.boxes.result.number(f), nil
+		}
+		return doc.boxes.number(idx, f, old), nil
 	case nodeTrue:
 		return true, nil
 	case nodeFalse:
@@ -402,27 +432,57 @@ func decodeAnyNodeReuse(doc *parsedDoc, idx int32, src []byte, old any) (any, er
 	case nodeObject:
 		mp, _ := old.(map[string]any)
 		if mp == nil {
-			mp = make(map[string]any, countObjectPairs(doc, idx))
+			if doc.work != nil {
+				mp = doc.work.object(doc, idx)
+			} else {
+				mp = newDynamicMap(doc, idx)
+			}
 		}
 		return decodeAnyMapReuse(doc, idx, src, mp)
 	case nodeArray:
+		if doc.work != nil {
+			return doc.work.array(doc, idx, src)
+		}
 		sl, _ := old.([]any)
-		return decodeAnySliceReuse(doc, idx, src, sl)
+		out, err := decodeAnySliceReuse(doc, idx, src, sl)
+		if err != nil {
+			return nil, err
+		}
+		if sl != nil && len(sl) == len(out) {
+			return old, nil
+		}
+		return out, nil
 	}
 	return nil, &ErrUnsupportedType{Type: n.Kind.String()}
 }
 
 func decodeAnyMapReuse(doc *parsedDoc, rootIdx int32, src []byte, mp map[string]any) (map[string]any, error) {
-	for c := firstChild(&doc.slab, rootIdx); c != noNode; {
+	// Fresh scalar destinations need only one map operation. Keep looking
+	// up containers so duplicate object keys retain the existing merge rules.
+	reuse := len(mp) != 0
+	for c, limit := rootIdx+1, doc.slab.skip(rootIdx); c < limit; {
 		keyNode := doc.slab.view(c)
-		key := decodeJSONStringValueFlags(src[keyNode.Start:keyNode.End], keyNode.Flags)
+		raw := src[keyNode.Start:keyNode.End]
+		key := bytesToString(raw)
+		if stringNeedsUnescapeFlags(keyNode.Flags, raw) {
+			key = doc.escaped.lookup(c, raw)
+		}
 		valueIdx := c + 1
-		value, err := decodeAnyNodeReuse(doc, valueIdx, src, mp[key])
+		var old any
+		if reuse {
+			old = mp[key]
+		} else if doc.work == nil {
+			switch doc.slab.kind(valueIdx) {
+			case nodeObject, nodeArray:
+				old = mp[key]
+			}
+		}
+		value, err := decodeAnyNodeReuse(doc, valueIdx, src, old)
 		if err != nil {
 			return nil, err
 		}
 		mp[key] = value
-		c = nextChild(&doc.slab, rootIdx, valueIdx)
+		c = doc.slab.skip(valueIdx)
 	}
 	return mp, nil
 }
@@ -448,7 +508,7 @@ func decodeAnySliceReuse(doc *parsedDoc, rootIdx int32, src []byte, out []any) (
 		return out, nil
 	}
 	i := 0
-	for c := firstChild(&doc.slab, rootIdx); c != noNode; i, c = i+1, nextChild(&doc.slab, rootIdx, c) {
+	for c, limit := rootIdx+1, doc.slab.skip(rootIdx); c < limit; i, c = i+1, doc.slab.skip(c) {
 		if i >= len(out) {
 			out = append(out, nil)
 		}
@@ -603,9 +663,9 @@ func decodeIntoStringSlice(doc *parsedDoc, rootIdx int32, src []byte, rv reflect
 		raw := src[vn.Start:vn.End]
 		var s string
 		if stringNeedsUnescapeFlags(vn.Flags, raw) {
-			s = bytesToString(unescapeJSONString(raw))
+			s = bytesToString(decodeEscaped(raw))
 		} else {
-			s = *(*string)(unsafe.Pointer(&raw))
+			s = bytesToString(raw)
 		}
 		*(*string)(unsafe.Pointer(uintptr(base) + uintptr(i)*strSize)) = s
 		i++
@@ -630,6 +690,9 @@ func decodeIntoMap(doc *parsedDoc, rootIdx int32, src []byte, rv reflect.Value) 
 	}
 	if rv.Type() == stringAnyMapType {
 		return decodeIntoStringAnyMap(doc, rootIdx, src, rv)
+	}
+	if rv.Type() == stringUint64MapType {
+		return decodeUint64Map(doc, rootIdx, src, rv.Addr().Interface().(*map[string]uint64))
 	}
 	if rv.IsNil() {
 		// The AST stores object children as key/value pairs. Reserve the
@@ -663,6 +726,28 @@ func decodeIntoMap(doc *parsedDoc, rootIdx int32, src []byte, rv reflect.Value) 
 	return nil
 }
 
+// Decode counters directly into their final Go map. Existing entries
+// survive absent fields, as on the general reflection path.
+func decodeUint64Map(doc *parsedDoc, root int32, src []byte, dst *map[string]uint64) error {
+	if *dst == nil {
+		*dst = make(map[string]uint64, countObjectPairs(doc, root))
+	}
+	for c, end := root+1, doc.slab.skip(root); c < end; c = doc.slab.skip(c + 1) {
+		k := doc.slab.view(c)
+		key := bytesToString(unescapeJSONStringFlags(k.Flags, src[k.Start:k.End]))
+		n := doc.slab.view(c + 1)
+		if n.Kind != nodeNumber {
+			return &ErrTypeMismatch{SrcKind: n.Kind.String(), DstType: "uint64"}
+		}
+		v, err := parseUintBytes(src[n.Start:n.End], 64)
+		if err != nil {
+			return err
+		}
+		(*dst)[key] = v
+	}
+	return nil
+}
+
 func decodeIntoStringAnyMap(doc *parsedDoc, rootIdx int32, src []byte, rv reflect.Value) error {
 	var mp map[string]any
 	if !rv.IsNil() {
@@ -680,24 +765,11 @@ func decodeIntoStringAnyMap(doc *parsedDoc, rootIdx int32, src []byte, rv reflec
 	return nil
 }
 
-// decodeJSONStringValue returns a string without copying valid, unescaped
-// input. For escaped input, unescapeJSONString owns the newly allocated byte
-// buffer, so converting its header directly avoids a second copy. This package
-// intentionally exposes the same source-lifetime contract as decodeIntoString:
-// callers must keep src alive while decoded values are in use.
-func decodeJSONStringValue(raw []byte) string {
-	return bytesToString(unescapeJSONString(raw))
-}
-
-func decodeJSONStringValueFlags(raw []byte, flags tokenFlags) string {
-	return bytesToString(unescapeJSONStringFlags(flags, raw))
-}
-
 func unescapeJSONStringFlags(flags tokenFlags, raw []byte) []byte {
 	if !stringNeedsUnescapeFlags(flags, raw) {
 		return raw
 	}
-	return unescapeJSONString(raw)
+	return decodeEscaped(raw)
 }
 
 func stringNeedsUnescapeFlags(flags tokenFlags, raw []byte) bool {
@@ -707,11 +779,12 @@ func stringNeedsUnescapeFlags(flags tokenFlags, raw []byte) bool {
 	if flags&tokenStringASCII != 0 {
 		return false
 	}
-	return jsonStringNeedsUnescape(raw)
+	return !utf8.Valid(raw)
 }
 
+// bytesToString borrows immutable storage. Never use it for reusable scratch.
 func bytesToString(b []byte) string {
-	return *(*string)(unsafe.Pointer(&b))
+	return unsafe.String(unsafe.SliceData(b), len(b))
 }
 
 // decodeIntoStruct uses cached typeInfo. First call per type builds
@@ -814,9 +887,9 @@ func decodeStructFieldAt(doc *parsedDoc, rootIdx int32, src []byte, base unsafe.
 		if n.Kind == nodeString {
 			raw := src[n.Start:n.End]
 			if stringNeedsUnescapeFlags(n.Flags, raw) {
-				*(*string)(fieldPtr) = bytesToString(unescapeJSONString(raw))
+				*(*string)(fieldPtr) = bytesToString(decodeEscaped(raw))
 			} else {
-				*(*string)(fieldPtr) = *(*string)(unsafe.Pointer(&raw))
+				*(*string)(fieldPtr) = bytesToString(raw)
 			}
 			return nil
 		}
@@ -859,17 +932,7 @@ func storeUintAt(p unsafe.Pointer, kind reflect.Kind, value uint64) {
 // bytesEqual compares two byte slices without allocation. Replaces
 // strings.EqualFold / bytes.Equal where we know the input is exact-match
 // (no escape sequences in JSON keys).
-func bytesEqual(a, b []byte) bool {
-	if len(a) != len(b) {
-		return false
-	}
-	for i := range a {
-		if a[i] != b[i] {
-			return false
-		}
-	}
-	return true
-}
+func bytesEqual(a, b []byte) bool { return bytes.Equal(a, b) }
 
 // --- helpers --------------------------------------------------------------
 
@@ -939,6 +1002,7 @@ type typeInfo struct {
 	hasPtrUnmarshaler     bool // *T implements json.Unmarshaler
 	hasPtrTextUnmarshaler bool // *T implements encoding.TextUnmarshaler
 	sizeHint              int  // cached capacity estimate, when it depends only on the type
+	dynamicMapFields      bool
 	hintFromType          bool // sizeHint is valid
 	directSupport         atomic.Uint32
 	fieldByFirst          [256]int32
@@ -1150,6 +1214,9 @@ func buildTypeInfo(t reflect.Type) *typeInfo {
 			}
 		}
 		ft := f.Type
+		if ft.Kind() == reflect.Map {
+			ti.dynamicMapFields = true
+		}
 		var elemType reflect.Type
 		switch ft.Kind() {
 		case reflect.Ptr:
@@ -1598,7 +1665,7 @@ func parseFloatBytes(b []byte, bits int) (float64, error) {
 			return float64(n), nil
 		}
 	}
-	f, err := strconv.ParseFloat(*(*string)(unsafe.Pointer(&b)), bits)
+	f, err := strconv.ParseFloat(bytesToString(b), bits)
 	if err != nil {
 		return 0, &SyntaxError{Msg: "invalid number: " + string(b)}
 	}
@@ -1632,6 +1699,18 @@ func parseSimpleDecimal(b []byte, bits int) (float64, bool) {
 		n = n*10 + uint64(b[i]-'0')
 		digits++
 		i++
+	}
+	// An integer already has its complete magnitude. Avoid scanning its
+	// bytes again in isIntegerJSONNumber and the checked integer parser.
+	if i == len(b) && digits > 0 {
+		value := float64(n)
+		if negative {
+			value = -value
+		} // including -0
+		if bits == 32 {
+			value = float64(float32(value))
+		}
+		return value, true
 	}
 	if i >= len(b) || b[i] != '.' || digits == 0 {
 		return 0, false
@@ -1683,7 +1762,7 @@ var floatPowers10 = [...]float64{
 }
 
 func parseIntBytesFallback(b []byte, bits int) (int64, error) {
-	n, err := strconv.ParseInt(*(*string)(unsafe.Pointer(&b)), 10, bits)
+	n, err := strconv.ParseInt(bytesToString(b), 10, bits)
 	if err != nil {
 		return 0, &SyntaxError{Msg: "invalid number: " + string(b)}
 	}
@@ -1691,7 +1770,7 @@ func parseIntBytesFallback(b []byte, bits int) (int64, error) {
 }
 
 func parseUintBytesFallback(b []byte, bits int) (uint64, error) {
-	n, err := strconv.ParseUint(*(*string)(unsafe.Pointer(&b)), 10, bits)
+	n, err := strconv.ParseUint(bytesToString(b), 10, bits)
 	if err != nil {
 		return 0, &SyntaxError{Msg: "invalid number: " + string(b)}
 	}
@@ -1766,13 +1845,24 @@ func unescapeJSONString(s []byte) []byte {
 	if !needsUnescape {
 		return s
 	}
-	out := make([]byte, 0, len(s))
+	return decodeEscaped(s)
+}
+
+func decodeEscaped(s []byte) []byte {
+	return appendUnescaped(make([]byte, 0, len(s)), s)
+}
+
+// appendUnescaped decodes into caller storage. Copy unescaped runs together,
+// including valid UTF-8, and expand each malformed byte to U+FFFD.
+func appendUnescaped(out, s []byte) []byte {
+	run := 0
 	for i := 0; i < len(s); {
 		c := s[i]
 		if c == '\\' {
+			out = append(out, s[run:i]...)
 			i++
 			if i >= len(s) {
-				break
+				return out
 			}
 			switch s[i] {
 			case '"':
@@ -1820,94 +1910,32 @@ func unescapeJSONString(s []byte) []byte {
 					// Lone low surrogate.
 					r = 0xFFFD
 				}
-				out = append(out, encodeRune(r)...)
+				out = utf8.AppendRune(out, r)
 				i += 4
 			default:
 				out = append(out, c)
 			}
 			i++
+			run = i
 			continue
 		}
-		// High byte: decode UTF-8. If invalid, emit U+FFFD.
-		if c < 0x80 {
-			out = append(out, c)
+		if c < utf8.RuneSelf {
 			i++
 			continue
 		}
-		r, size := decodeRune(s[i:])
-		if r < 0 {
-			out = append(out, 0xEF, 0xBF, 0xBD)
-			i++
-			continue
+		_, width := utf8.DecodeRune(s[i:])
+		if width == 1 {
+			out = append(out, s[run:i]...)
+			out = utf8.AppendRune(out, utf8.RuneError)
+			run = i + 1
 		}
-		out = append(out, encodeRune(r)...)
-		i += size
+		i += width
 	}
-	return out
-}
-
-// decodeRune decodes one UTF-8 rune from b. Returns (-1, -1) on invalid.
-func decodeRune(b []byte) (rune, int) {
-	if len(b) == 0 {
-		return -1, -1
-	}
-	c := b[0]
-	switch {
-	case c < 0x80:
-		return rune(c), 1
-	case c < 0xC2:
-		return -1, -1
-	case c < 0xE0:
-		if len(b) < 2 || b[1]&0xC0 != 0x80 {
-			return -1, -1
-		}
-		r := rune(c&0x1F)<<6 | rune(b[1]&0x3F)
-		if r < 0x80 {
-			return -1, -1
-		}
-		return r, 2
-	case c < 0xF0:
-		if len(b) < 3 || b[1]&0xC0 != 0x80 || b[2]&0xC0 != 0x80 {
-			return -1, -1
-		}
-		r := rune(c&0x0F)<<12 | rune(b[1]&0x3F)<<6 | rune(b[2]&0x3F)
-		if r < 0x800 {
-			return -1, -1
-		}
-		// Surrogates are invalid.
-		if r >= 0xD800 && r < 0xE000 {
-			return -1, -1
-		}
-		return r, 3
-	case c < 0xF5:
-		if len(b) < 4 || b[1]&0xC0 != 0x80 || b[2]&0xC0 != 0x80 || b[3]&0xC0 != 0x80 {
-			return -1, -1
-		}
-		r := rune(c&0x07)<<18 | rune(b[1]&0x3F)<<12 | rune(b[2]&0x3F)<<6 | rune(b[3]&0x3F)
-		if r < 0x10000 || r > 0x10FFFF {
-			return -1, -1
-		}
-		return r, 4
-	}
-	return -1, -1
+	return append(out, s[run:]...)
 }
 
 func jsonStringNeedsUnescape(s []byte) bool {
-	for i := 0; i < len(s); i++ {
-		c := s[i]
-		if c == '\\' || c < 0x20 {
-			return true
-		}
-		if c < 0x80 {
-			continue
-		}
-		_, size := decodeRune(s[i:])
-		if size < 0 {
-			return true
-		}
-		i += size - 1
-	}
-	return false
+	return bytes.IndexByte(s, '\\') >= 0 || !utf8.Valid(s)
 }
 
 func hexToRune(b []byte) rune {
@@ -1928,31 +1956,6 @@ func hexToRune(b []byte) rune {
 		r = r*16 + d
 	}
 	return r
-}
-
-func encodeRune(r rune) []byte {
-	if r < 0x80 {
-		return []byte{byte(r)}
-	}
-	if r < 0x800 {
-		return []byte{
-			byte(0xc0 | (r >> 6)),
-			byte(0x80 | (r & 0x3f)),
-		}
-	}
-	if r < 0x10000 {
-		return []byte{
-			byte(0xe0 | (r >> 12)),
-			byte(0x80 | ((r >> 6) & 0x3f)),
-			byte(0x80 | (r & 0x3f)),
-		}
-	}
-	return []byte{
-		byte(0xf0 | (r >> 18)),
-		byte(0x80 | ((r >> 12) & 0x3f)),
-		byte(0x80 | ((r >> 6) & 0x3f)),
-		byte(0x80 | (r & 0x3f)),
-	}
 }
 
 // --- interface implementations --------------------------------------------

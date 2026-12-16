@@ -271,7 +271,7 @@ func TestPathMutationResetAndFree(t *testing.T) {
 		t.Fatalf("mutation after Reset changed=%v err=%v", changed, err)
 	}
 	dec.Free()
-	if dec.arena != nil || dec.doc.ownedSource != nil {
+	if dec.doc.slab.arena != nil || dec.doc.ownedSource != nil {
 		t.Fatal("Free retained mutation-owned storage")
 	}
 }
