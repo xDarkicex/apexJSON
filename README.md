@@ -1,7 +1,5 @@
 ![ApexJSON — a redlining speedometer](docs/images/banner.svg)
 
-# ApexJSON
-
 ApexJSON is an unsafe-first, pure-Go JSON engine for workloads where parsing cost, allocation pressure, and memory layout matter.
 
 The current engine lives in the v2 module:
