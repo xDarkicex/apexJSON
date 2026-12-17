@@ -1,3 +1,5 @@
+![ApexJSON — a redlining speedometer](docs/images/banner.svg)
+
 # ApexJSON
 
 ApexJSON is an unsafe-first, pure-Go JSON engine for workloads where parsing cost, allocation pressure, and memory layout matter.
@@ -13,6 +15,25 @@ github.com/xDarkicex/apexJSON/v2
 > performance work. Use `github.com/xDarkicex/apexJSON/v2` for the native
 > engine, or `github.com/xDarkicex/apexJSON/v2/compat` for an
 > `encoding/json`-shaped migration surface.
+
+## Get started
+
+The v2 module requires Go 1.25.7 or newer:
+
+```bash
+go get github.com/xDarkicex/apexJSON/v2
+```
+
+Choose an API for the work you need:
+
+| Goal | API |
+| --- | --- |
+| Decode into a Go value | `Unmarshal` |
+| Encode a Go value | `Marshal`, `AppendMarshal`, `AppendMarshalPtr` |
+| Query or edit a reusable document | `NewDecoder`, `Parse`, `Get`, `SetPathRaw` |
+| Migrate from `encoding/json` | `v2/compat` |
+
+![JSON decoding paths](docs/images/decode-flow.svg)
 
 For an `encoding/json`-shaped migration surface, use the compatibility
 facade:
@@ -365,6 +386,8 @@ Decoding has the same shape. The parser builds an off-heap tape with no reflecti
 
 ## Memory and ownership
 
+![Decoder value lifetime](docs/images/lifetime.svg)
+
 - AST/tape columns and reusable parser scratch memory are backed by `github.com/xDarkicex/memory` arenas.
 - The input `[]byte` is borrowed by parsed values and should remain alive and unchanged while those values are in use.
 - Clean strings and map keys may alias the input bytes. Keep the buffer unchanged for as long as those strings or keys are in use.
@@ -475,4 +498,4 @@ It is not yet a generated-code or SIMD engine. Those may become future implement
 
 ## License
 
-MIT. See [LICENSE](LICENSE).
+The repository does not currently include a license file. Consult the project owner for licensing terms.
